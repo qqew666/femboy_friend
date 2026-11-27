@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "femboychik",
+  "version": "1.0.0",
+  "name": "Фембойчик",
+  "description": "Компаньон с характером, инвентарём и развитием навыков.",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["dev.femboychik.FemboychikMod"],
+    "client": ["dev.femboychik.client.FemboychikClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.14",
+    "fabric-api": ">=0.116.18",
+    "minecraft": "1.21.1",
+    "java": ">=21"
+  }
+}
