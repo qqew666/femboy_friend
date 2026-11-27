@@ -21,6 +21,7 @@ import net.minecraft.world.item.component.ItemLore;
 final class CompanionMenu extends ChestMenu {
     private static final int STORAGE = 27;
     private static final int MENU_END = 36;
+    private static final String[] LEVELS = {"I", "II", "III"};
     private final Companion npc;
     private final boolean skillsPage;
 
@@ -34,12 +35,14 @@ final class CompanionMenu extends ChestMenu {
     private void refreshButtons() {
         Container panel = getContainer();
         if (skillsPage) {
-            panel.setItem(28, skill(Items.IRON_AXE, Companion.Skill.FOREST,
-                "I · Лесные задания дают опыт", "II · Быстрая рубка и крафт топоров", "III · Мостики через небольшие разрывы"));
-            panel.setItem(30, skill(Items.IRON_PICKAXE, Companion.Skill.CAVE,
-                "I · Спуск в шахту и поиск видимой руды", "II · Добыча вместе с тобой", "III · Самостоятельная добыча и доставка домой"));
-            panel.setItem(32, skill(Items.IRON_SWORD, Companion.Skill.COMBAT,
-                "I · Помощь против одиночных врагов", "II · Больше уверенности", "III · Частые атаки и крафт мечей"));
+            showSkillLevels(1, Items.IRON_AXE, Companion.Skill.FOREST,
+                "Открывает следующий уровень рубки", "Быстрая рубка и крафт топоров", "Мостики через небольшие разрывы");
+            showSkillLevels(3, Items.IRON_PICKAXE, Companion.Skill.CAVE,
+                "Спуск и добыча открытой руды рядом с хозяином",
+                "Алмазы, изумруды и древние обломки подходящей киркой",
+                "Самостоятельная добыча, крафт кирок и доставка к сундуку");
+            showSkillLevels(5, Items.IRON_SWORD, Companion.Skill.COMBAT,
+                "Помощь против одиночных врагов", "Противостоит более опасным врагам", "Частые атаки и крафт мечей");
             panel.setItem(34, button(Items.EXPERIENCE_BOTTLE, "Опыт · " + npc.experience(),
                 "Опыт начисляется за добычу и совместные бои."));
             panel.setItem(35, button(Items.ARROW, "Назад к инвентарю"));
@@ -48,9 +51,9 @@ final class CompanionMenu extends ChestMenu {
         panel.setItem(27, button(Items.COMPASS, "Следуй за мной", "Текущая задача · " + task()));
         panel.setItem(28, button(Items.SHIELD, "Жди здесь"));
         panel.setItem(29, button(Items.OAK_LOG, "Руби деревья поблизости"));
-        panel.setItem(30, button(Items.IRON_PICKAXE, "Добывай руду", "Открывается на II уровне шахты"));
+        panel.setItem(30, button(Items.IRON_PICKAXE, "Добывай руду", "Открывается на I уровне шахты"));
         panel.setItem(31, button(Items.LANTERN, "Запомнить вход в шахту", position(npc.mine())));
-        panel.setItem(32, button(Items.RED_BED, "Иди домой", position(npc.home())));
+        panel.setItem(32, button(Items.RED_BED, "Иди домой", position(npc.home()), "Сундук · " + position(npc.storage())));
         panel.setItem(33, button(Items.APPLE, "Самочувствие", npc.status().getString(),
             "Здоровье · " + (int) Math.ceil(npc.getHealth()) + " / " + (int) npc.getMaxHealth(),
             "Бодрость · " + npc.energy() + " / 100", "Сытость · " + npc.food() + " / 20",
@@ -58,7 +61,8 @@ final class CompanionMenu extends ChestMenu {
         panel.setItem(34, button(Items.EXPERIENCE_BOTTLE, "Дерево навыков", "Доступный опыт · " + npc.experience()));
         panel.setItem(35, button(Items.BOOK, "Подсказка",
             "Переложи еду или инструменты в верхние ячейки.",
-            "Нажми ПКМ с едой, чтобы угостить Фембойчика."));
+            "Нажми ПКМ с едой, чтобы угостить Фембойчика.",
+            "Shift + ПКМ компасом по кровати или сундуку · привязать."));
     }
 
     private String task() {
@@ -75,11 +79,17 @@ final class CompanionMenu extends ChestMenu {
         return pos == null ? "Координаты пока неизвестны" : pos.getX() + ", " + pos.getY() + ", " + pos.getZ();
     }
 
-    private ItemStack skill(Item icon, Companion.Skill skill, String... uses) {
+    private void showSkillLevels(int column, Item icon, Companion.Skill skill, String... benefits) {
+        Container panel = getContainer();
         int rank = npc.rank(skill);
-        String[] lines = java.util.Arrays.copyOf(uses, uses.length + 1);
-        lines[uses.length] = rank == 3 ? "Развит полностью" : "Клик · купить за " + Companion.price(rank) + " опыта";
-        return button(icon, skill.title + " · " + rank + " / 3", lines);
+        for (int index = 0; index < LEVELS.length; index++) {
+            panel.setItem(index * 9 + column, button(icon, skill.title + " · уровень " + LEVELS[index],
+                benefits[index], index < rank ? "Открыт" : "Цена · " + Companion.price(index) + " опыта"));
+        }
+
+        String action = rank == 3 ? "Развит полностью" : "Клик · купить уровень " + LEVELS[rank]
+            + " за " + Companion.price(rank) + " опыта";
+        panel.setItem(STORAGE + column, button(icon, skill.title + " · " + rank + " / 3", action));
     }
 
     private static ItemStack button(Item icon, String label, String... lore) {
@@ -92,13 +102,15 @@ final class CompanionMenu extends ChestMenu {
 
     @Override
     public boolean stillValid(Player player) {
-        return npc.isAlive() && npc.isOwnedBy(player) && player.distanceToSqr(npc) <= 64;
+        return npc.isAlive() && player.isAlive() && !player.isSpectator() && player.level() == npc.level()
+            && npc.isOwnedBy(player) && player.distanceToSqr(npc) <= 64;
     }
 
     @Override
     public void clicked(int slot, int key, ClickType click, Player viewer) {
+        if (!stillValid(viewer)) return;
         if (slot >= STORAGE && slot < MENU_END) {
-            if (click != ClickType.PICKUP || !(viewer instanceof ServerPlayer player) || !stillValid(player)) return;
+            if (click != ClickType.PICKUP || !(viewer instanceof ServerPlayer player)) return;
             if (skillsPage) {
                 switch (slot) {
                     case 28 -> npc.buySkill(player, Companion.Skill.FOREST);
@@ -170,7 +182,8 @@ final class CompanionMenu extends ChestMenu {
 
     @Override
     public ItemStack quickMoveStack(Player player, int index) {
-        if (index < 0 || index >= slots.size() || index >= STORAGE && index < MENU_END || skillsPage) {
+        if (!stillValid(player) || index < 0 || index >= slots.size()
+                || index >= STORAGE && index < MENU_END || skillsPage) {
             return ItemStack.EMPTY;
         }
         Slot slot = slots.get(index);

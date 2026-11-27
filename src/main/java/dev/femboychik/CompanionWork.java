@@ -4,6 +4,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Predicate;
+import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.component.DataComponents;
@@ -49,6 +50,7 @@ final class CompanionWork {
     private int searchAt;
     private int startedWorking;
     private int aimAt;
+    private int lastAimTick;
     private int collected;
     private int huntAt;
     private int weaponSlot = -1;
@@ -68,7 +70,20 @@ final class CompanionWork {
         target = null;
         stand = null;
         startedWorking = 0;
+        clearAim();
+    }
+
+    void clearAim() {
         aimAt = 0;
+    }
+
+    boolean isAiming() {
+        return aimAt != 0 && npc.tickCount - lastAimTick < 4;
+    }
+
+    void lookAtActiveBlock() {
+        if (isAiming()) npc.getLookControl().setLookAt(
+            target.getX() + 0.5, target.getY() + 0.5, target.getZ() + 0.5, 12, 12);
     }
 
     void offerLogging(BlockPos pos) {
@@ -79,7 +94,7 @@ final class CompanionWork {
     boolean assistLogging(ServerLevel level, ServerPlayer owner) {
         if (assistOrigin == null) return false;
         if (npc.tickCount > assistUntil || npc.distanceToSqr(Vec3.atCenterOf(assistOrigin)) > 144
-            || owner == null || owner.distanceToSqr(npc) > 144) {
+            || owner.distanceToSqr(npc) > 144) {
             assistOrigin = null;
             clearTarget();
             return false;
@@ -88,27 +103,27 @@ final class CompanionWork {
     }
 
     void run(ServerLevel level, ServerPlayer owner, boolean mining) {
-        BlockPos home = npc.home();
-        if (mining && npc.rank(Companion.Skill.CAVE) == 3 && home != null && (delivering || collected >= 8)) {
-            npc.setStatus("Несу добычу домой");
-            if (npc.distanceToSqr(Vec3.atCenterOf(home)) >= 16) {
+        int rank = npc.rank(Companion.Skill.CAVE);
+        BlockPos delivery = mining && rank == 3 ? npc.storageDestination(level) : null;
+        if (delivery != null && (delivering || collected >= 8) && chest(level, owner, false) != null) {
+            npc.setStatus("Несу добычу к сундуку");
+            if (npc.distanceToSqr(Vec3.atCenterOf(delivery)) >= 16) {
                 delivering = true;
-                if (npc.tickCount % 20 == 0 && !npc.goTo(home, 0.95)) searchAt = npc.tickCount + 30;
+                if (npc.tickCount % 20 == 0 && !npc.goTo(delivery, 0.95)) searchAt = npc.tickCount + 30;
                 return;
             }
-            depositOres(level, home);
+            depositOres(level, owner);
             delivering = false;
             collected = 0;
             clearTarget();
-            npc.speak(owner, false, "Я вернулся с рудой.");
+            npc.speak(owner, false, "Я принёс руду.");
         }
-        BlockPos center = mining && npc.mine() != null ? npc.mine() : owner != null ? owner.blockPosition() : npc.blockPosition();
-        if (mining && npc.rank(Companion.Skill.CAVE) < 3 && (owner == null || owner.distanceToSqr(npc) > 289)) {
+        BlockPos center = mining && rank == 3 && npc.mine() != null ? npc.mine() : owner.blockPosition();
+        if (mining && rank < 3 && owner.distanceToSqr(npc) > 289) {
             npc.setStatus("Жду тебя для похода в шахту");
             npc.getNavigation().stop();
             return;
         }
-        if (mining && npc.rank(Companion.Skill.CAVE) < 3) center = owner.blockPosition();
         if (npc.distanceToSqr(Vec3.atCenterOf(center)) > 81 && target == null) {
             npc.setStatus(mining ? "Иду ко входу в шахту" : "Иду искать деревья");
             if (npc.tickCount % 20 == 0) npc.goTo(center, 1);
@@ -116,7 +131,7 @@ final class CompanionWork {
         }
         if (!workInArea(level, owner, center, mining, mining ? 10 : 12)) {
             npc.setStatus(mining ? "Ищу доступную руду" : "Ищу деревья");
-            if (mining && npc.rank(Companion.Skill.CAVE) == 3 && home != null && collected > 0) delivering = true;
+            if (delivery != null && collected > 0 && chest(level, owner, false) != null) delivering = true;
         }
     }
 
@@ -125,12 +140,12 @@ final class CompanionWork {
             npc.setStatus("Работа с блоками выключена правилом mobGriefing");
             return true;
         }
-        if (target != null && !eligible(level, target, mining)) clearTarget();
+        if (target != null && (!eligible(level, target, mining) || !level.mayInteract(owner, target))) clearTarget();
         if (target == null) {
             if (npc.tickCount < searchAt) return false;
             searchAt = npc.tickCount + 44;
             unreachable.entrySet().removeIf(entry -> entry.getValue() <= npc.tickCount);
-            selectTarget(level, center, mining, radius);
+            selectTarget(level, owner, center, mining, radius);
             if (target == null) {
                 npc.speak(owner, false, mining ? "Доступных жил поблизости не вижу." : "Поблизости нет дерева, до которого я могу добраться.");
                 return false;
@@ -141,16 +156,18 @@ final class CompanionWork {
         ItemStack tool = selectTool(state, mining);
         if (mining && tool.isEmpty()) {
             npc.setStatus("Нужна подходящая кирка");
-            npc.speak(owner, false, "Дай мне подходящую кирку, или оставь материалы для крафта.");
+            npc.speak(owner, false, npc.rank(Companion.Skill.CAVE) == 3
+                ? "Дай мне подходящую кирку или оставь материалы для крафта."
+                : "Положи подходящую кирку в мой инвентарь.");
+            unreachable.put(target, npc.tickCount + 100);
             clearTarget();
-            searchAt = npc.tickCount + 100;
+            searchAt = npc.tickCount + 12;
             return true;
         }
         setHeld(tool);
         npc.setStatus(mining ? "Добываю руду" : "Рублю дерево");
-        npc.getLookControl().setLookAt(target.getX() + 0.5, target.getY() + 0.5, target.getZ() + 0.5, 30, 30);
         if (npc.getEyePosition().distanceToSqr(Vec3.atCenterOf(target)) > 14.44 || !npc.seesBlock(level, target)) {
-            aimAt = 0;
+            clearAim();
             if (npc.tickCount - startedWorking > 160) {
                 unreachable.put(target, npc.tickCount + 300);
                 clearTarget();
@@ -161,7 +178,9 @@ final class CompanionWork {
         }
 
         npc.getNavigation().stop();
-        if (aimAt == 0) aimAt = npc.tickCount;
+        if (aimAt == 0 || npc.tickCount - lastAimTick > 4) aimAt = npc.tickCount;
+        lastAimTick = npc.tickCount;
+        lookAtActiveBlock();
         if ((npc.tickCount - aimAt) % 12 == 0) npc.swing(InteractionHand.MAIN_HAND, true);
         float hardness = state.getDestroySpeed(level, target);
         if (hardness < 0) {
@@ -172,7 +191,14 @@ final class CompanionWork {
         int duration = Math.max(10, Math.round(30 * hardness / toolSpeed));
         if (!mining && npc.rank(Companion.Skill.FOREST) >= 2) duration = Math.max(8, duration * 3 / 4);
         if (npc.tickCount - aimAt < duration) return true;
-        var drops = Block.getDrops(state, level, target, level.getBlockEntity(target), npc, tool);
+        var blockEntity = level.getBlockEntity(target);
+        if (!PlayerBlockBreakEvents.BEFORE.invoker().beforeBlockBreak(level, owner, target, state, blockEntity)
+                || level.getBlockState(target) != state) {
+            unreachable.put(target, npc.tickCount + 300);
+            clearTarget();
+            return false;
+        }
+        var drops = Block.getDrops(state, level, target, blockEntity, npc, tool);
         if (level.destroyBlock(target, false, npc)) {
             drops.forEach(this::store);
             wearTool(level, tool);
@@ -185,11 +211,12 @@ final class CompanionWork {
         return true;
     }
 
-    private void selectTarget(ServerLevel level, BlockPos center, boolean mining, int radius) {
+    private void selectTarget(ServerLevel level, ServerPlayer owner, BlockPos center, boolean mining, int radius) {
         int attempts = 0;
         BlockPos origin = npc.blockPosition();
         for (BlockPos pos : BlockPos.withinManhattan(origin, radius, mining ? 5 : 8, radius)) {
-            if (pos.distSqr(center) > (radius + 4) * (radius + 4) || unreachable.containsKey(pos) || !eligible(level, pos, mining)) continue;
+            if (pos.distSqr(center) > (radius + 4) * (radius + 4) || unreachable.containsKey(pos)
+                    || !eligible(level, pos, mining) || !level.mayInteract(owner, pos)) continue;
             if (npc.getEyePosition().distanceToSqr(Vec3.atCenterOf(pos)) <= 14.44 && npc.seesBlock(level, pos)) {
                 target = pos.immutable();
                 stand = origin;
@@ -223,8 +250,9 @@ final class CompanionWork {
         if (!level.hasChunkAt(pos)) return false;
         BlockState state = level.getBlockState(pos);
         if (mining) {
-            if (!Companion.isOre(state)) return false;
-            if (npc.rank(Companion.Skill.CAVE) < 3 && (state.is(BlockTags.DIAMOND_ORES)
+            int rank = npc.rank(Companion.Skill.CAVE);
+            if (rank == 0 || !Companion.isOre(state)) return false;
+            if (rank == 1 && (state.is(BlockTags.DIAMOND_ORES)
                 || state.is(BlockTags.EMERALD_ORES) || state.is(Blocks.ANCIENT_DEBRIS))) return false;
             for (Direction face : Direction.values()) {
                 BlockPos adjacent = pos.relative(face);
@@ -382,7 +410,7 @@ final class CompanionWork {
     }
 
     boolean huntForFood(ServerLevel level, ServerPlayer player) {
-        if (npc.food() > 8 || hasFoodAtHome(level, npc.home()) || npc.pack.hasAnyMatching(item -> item.has(DataComponents.FOOD))) return false;
+        if (npc.food() > 8 || hasFoodAtHome(level, player) || npc.pack.hasAnyMatching(item -> item.has(DataComponents.FOOD))) return false;
         var prey = level.getEntitiesOfClass(net.minecraft.world.entity.animal.Animal.class, npc.getBoundingBox().inflate(12),
             animal -> (animal instanceof Chicken || animal instanceof Cow || animal instanceof Sheep || animal instanceof Pig)
                 && animal.isAlive() && !animal.isBaby() && !animal.hasCustomName() && npc.hasLineOfSight(animal))
@@ -439,27 +467,39 @@ final class CompanionWork {
         return best;
     }
 
-    private Container chest(ServerLevel level, BlockPos home, boolean needsFood) {
-        if (home == null || !level.hasChunkAt(home)) return null;
-        for (BlockPos pos : BlockPos.withinManhattan(home, 5, 2, 5)) {
-            BlockState state = level.getBlockState(pos);
-            if (!state.is(Blocks.CHEST) && !state.is(Blocks.TRAPPED_CHEST) && !state.is(Blocks.BARREL)) continue;
-            if (level.getBlockEntity(pos) instanceof Container storage
-                    && (!needsFood || storage.hasAnyMatching(item -> item.has(DataComponents.FOOD)))) return storage;
+    static boolean isStorage(BlockState state) {
+        return state.is(Blocks.CHEST) || state.is(Blocks.TRAPPED_CHEST) || state.is(Blocks.BARREL);
+    }
+
+    private Container chest(ServerLevel level, ServerPlayer owner, boolean needsFood) {
+        BlockPos destination = npc.storageDestination(level);
+        if (destination == null || !level.hasChunkAt(destination)) return null;
+        if (npc.storage() != null) return storageAt(level, owner, destination, needsFood);
+        for (BlockPos pos : BlockPos.withinManhattan(destination, 5, 2, 5)) {
+            Container storage = storageAt(level, owner, pos, needsFood);
+            if (storage != null) return storage;
         }
         return null;
     }
 
-    boolean hasFoodAtHome(ServerLevel level, BlockPos home) { return chest(level, home, true) != null; }
+    private Container storageAt(ServerLevel level, ServerPlayer owner, BlockPos pos, boolean needsFood) {
+        if (!level.hasChunkAt(pos) || !level.mayInteract(owner, pos) || !isStorage(level.getBlockState(pos))) return null;
+        if (level.getBlockEntity(pos) instanceof Container storage
+                && (!needsFood || storage.hasAnyMatching(item -> item.has(DataComponents.FOOD)))) return storage;
+        return null;
+    }
 
-    void eatAtHome(ServerLevel level, BlockPos home) {
-        if (home == null || npc.distanceToSqr(Vec3.atCenterOf(home)) >= 25) return;
-        Container storage = chest(level, home, true);
+    boolean hasFoodAtHome(ServerLevel level, ServerPlayer owner) { return chest(level, owner, true) != null; }
+
+    void eatAtHome(ServerLevel level, ServerPlayer owner) {
+        BlockPos destination = npc.storageDestination(level);
+        if (destination == null || npc.distanceToSqr(Vec3.atCenterOf(destination)) >= 25) return;
+        Container storage = chest(level, owner, true);
         if (storage != null) npc.eatFrom(storage, 0, storage.getContainerSize(), 13);
     }
 
-    private void depositOres(ServerLevel level, BlockPos home) {
-        Container storage = chest(level, home, false);
+    private void depositOres(ServerLevel level, ServerPlayer owner) {
+        Container storage = chest(level, owner, false);
         if (storage == null) return;
         for (int source = 0; source < npc.pack.getContainerSize(); source++) {
             ItemStack stack = npc.pack.getItem(source);
@@ -494,9 +534,9 @@ final class CompanionWork {
             && !level.getBlockState(pos.below()).is(Blocks.MAGMA_BLOCK);
     }
 
-    void serviceDoor(ServerLevel level) {
+    void serviceDoor(ServerLevel level, ServerPlayer owner) {
         if (activeDoor != null && npc.tickCount >= closeDoorAt && activeDoor.distSqr(npc.blockPosition()) > 4) {
-            changeDoor(level, activeDoor, false);
+            changeDoor(level, owner, activeDoor, false);
             activeDoor = null;
         }
         if (activeDoor != null) return;
@@ -504,13 +544,14 @@ final class CompanionWork {
         if (path == null || path.isDone()) return;
         BlockPos step = path.getNextNodePos();
         if (step.distSqr(npc.blockPosition()) > 6) return;
-        if (changeDoor(level, step, true)) {
+        if (changeDoor(level, owner, step, true)) {
             activeDoor = step;
             closeDoorAt = npc.tickCount + 30;
         }
     }
 
-    private boolean changeDoor(ServerLevel level, BlockPos pos, boolean open) {
+    private boolean changeDoor(ServerLevel level, ServerPlayer owner, BlockPos pos, boolean open) {
+        if (!level.mayInteract(owner, pos)) return false;
         BlockState state = level.getBlockState(pos);
         if (!state.hasProperty(BlockStateProperties.OPEN) || state.getValue(BlockStateProperties.OPEN) == open
                 || state.hasProperty(BlockStateProperties.POWERED) && state.getValue(BlockStateProperties.POWERED)) return false;
@@ -529,16 +570,16 @@ final class CompanionWork {
         return false;
     }
 
-    boolean traverseGap(ServerLevel level, BlockPos destination) {
+    boolean traverseGap(ServerLevel level, ServerPlayer owner) {
         if (!npc.onGround()) return false;
         BlockPos start = npc.blockPosition();
-        BlockPos difference = destination.subtract(start);
+        BlockPos difference = owner.blockPosition().subtract(start);
         if (difference.getX() == 0 && difference.getZ() == 0) return false;
         Direction direction = Math.abs(difference.getX()) >= Math.abs(difference.getZ())
             ? (difference.getX() > 0 ? Direction.EAST : Direction.WEST)
             : (difference.getZ() > 0 ? Direction.SOUTH : Direction.NORTH);
         BlockPos step = start.relative(direction);
-        if (changeDoor(level, step, true)) {
+        if (changeDoor(level, owner, step, true)) {
             activeDoor = step;
             closeDoorAt = npc.tickCount + 35;
             return true;
@@ -554,7 +595,8 @@ final class CompanionWork {
         }
         if (npc.rank(Companion.Skill.FOREST) < 3 || !level.getGameRules().getBoolean(GameRules.RULE_MOBGRIEFING)) return false;
         BlockPos support = step.below();
-        if (!level.isEmptyBlock(support) || level.isEmptyBlock(support.below()) && level.isEmptyBlock(start.below())) return false;
+        if (!level.mayInteract(owner, support) || !level.isEmptyBlock(support)
+                || level.isEmptyBlock(support.below()) && level.isEmptyBlock(start.below())) return false;
         for (int slot = 0; slot < npc.pack.getContainerSize(); slot++) {
             ItemStack material = npc.pack.getItem(slot);
             if (!(material.getItem() instanceof BlockItem block) || !material.is(Items.COBBLESTONE)

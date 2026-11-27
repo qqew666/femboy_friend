@@ -4,9 +4,11 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.GlobalPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtUtils;
+import net.minecraft.nbt.NbtOps;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.EntityDataSerializers;
@@ -28,6 +30,7 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.PathfinderMob;
 import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.ai.control.LookControl;
 import net.minecraft.world.entity.ai.goal.FloatGoal;
 import net.minecraft.world.entity.ai.navigation.GroundPathNavigation;
 import net.minecraft.world.entity.animal.Bee;
@@ -43,7 +46,9 @@ import net.minecraft.world.entity.LightningBolt;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.BedBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.level.pathfinder.PathType;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
@@ -63,6 +68,7 @@ public final class Companion extends PathfinderMob {
     private final int[] skills = new int[Skill.values().length];
     private UUID owner;
     private BlockPos home;
+    private GlobalPos storage;
     private BlockPos mine;
     private Mode mode = Mode.FOLLOW;
     private int experience;
@@ -84,6 +90,12 @@ public final class Companion extends PathfinderMob {
     public Companion(EntityType<? extends PathfinderMob> type, Level level) {
         super(type, level);
         setPersistenceRequired();
+        lookControl = new LookControl(this) {
+            @Override
+            protected boolean resetXRotOnTick() {
+                return !work.isAiming();
+            }
+        };
         GroundPathNavigation navigator = (GroundPathNavigation) getNavigation();
         navigator.setCanOpenDoors(true);
         navigator.setCanPassDoors(true);
@@ -116,6 +128,14 @@ public final class Companion extends PathfinderMob {
     int energy() { return Math.round(energy); }
     int food() { return Math.round(food); }
     BlockPos home() { return home; }
+    BlockPos storage() {
+        return storage != null && storage.dimension().equals(level().dimension()) ? storage.pos() : null;
+    }
+
+    BlockPos storageDestination(ServerLevel level) {
+        BlockPos linked = storage();
+        return linked != null || level.getServer().isPublished() ? linked : home;
+    }
     BlockPos mine() { return mine; }
     Mode mode() { return mode; }
     Component status() { return status; }
@@ -127,6 +147,7 @@ public final class Companion extends PathfinderMob {
 
     @Override
     protected InteractionResult mobInteract(Player player, InteractionHand hand) {
+        if (player.isSpectator()) return InteractionResult.PASS;
         if (owner != null && !isOwnedBy(player)) {
             if (!level().isClientSide) player.displayClientMessage(Component.literal("Фембойчик уже путешествует с другим игроком."), true);
             return InteractionResult.sidedSuccess(level().isClientSide);
@@ -155,7 +176,7 @@ public final class Companion extends PathfinderMob {
 
     boolean setMode(ServerPlayer player, Mode next) {
         if (next == Mode.HOME && home == null) return sayNo(player, "Пока не нашёл дом. Нужны крыша и мебель.");
-        if (next == Mode.MINE && rank(Skill.CAVE) < 2) return sayNo(player, "Открой второй уровень шахты, чтобы я мог добывать руду.");
+        if (next == Mode.MINE && rank(Skill.CAVE) < 1) return sayNo(player, "Открой первый уровень шахты, чтобы я мог добывать руду.");
         mode = next;
         work.reset();
         getNavigation().stop();
@@ -174,6 +195,17 @@ public final class Companion extends PathfinderMob {
     void rememberMine(ServerPlayer player) {
         mine = player.blockPosition().immutable();
         speak(player, true, "Запомнил этот вход в шахту.");
+    }
+
+    void bindHomeOrStorage(ServerPlayer player, BlockPos pos, BlockState state) {
+        if (state.getBlock() instanceof BedBlock) {
+            if (resting || isSleeping()) stopResting(null);
+            home = (state.getValue(BedBlock.PART) == BedPart.FOOT ? pos.relative(state.getValue(BedBlock.FACING)) : pos).immutable();
+            speak(player, true, "Запомнил эту кровать как дом.");
+        } else {
+            storage = GlobalPos.of(level().dimension(), pos.immutable());
+            speak(player, true, "Буду брать еду и складывать руду сюда.");
+        }
     }
 
     boolean buySkill(ServerPlayer player, Skill skill) {
@@ -215,14 +247,24 @@ public final class Companion extends PathfinderMob {
         if (!(level() instanceof ServerLevel level) || owner == null) return;
         ServerPlayer player = owner(level);
         animateStatus();
+        if (player == null) {
+            if (isSleeping()) stopResting(null);
+            setStatus("Жду возвращения хозяина");
+            getNavigation().stop();
+            work.clearAim();
+            return;
+        }
         if (attackCooldown > 0) attackCooldown--;
         updateNeeds(level, player);
-        openDoor(level);
+        if (tickCount % 5 == 0) work.serviceDoor(level, player);
         if (tickCount % 140 == 0) {
-            if (player != null && distanceToSqr(player) < 225) findHome(level, player);
+            if (!level.getServer().isPublished() && distanceToSqr(player) < 225) findHome(level, player);
             observe(level, player);
         }
-        if (tickCount % 4 != 0) return;
+        if (tickCount % 4 != 0) {
+            work.lookAtActiveBlock();
+            return;
+        }
 
         if (resting) {
             setStatus(isSleeping() ? "Сплю" : "Отдыхаю на месте");
@@ -237,7 +279,7 @@ public final class Companion extends PathfinderMob {
             if (shelter(level, player)) return;
         }
         if (work.huntForFood(level, player)) return;
-        if (food <= 9 && home != null && goHomeForFood(level)) return;
+        if (food <= 9 && goToStorageForFood(level, player)) return;
 
         switch (mode) {
             case FOLLOW -> {
@@ -246,7 +288,7 @@ public final class Companion extends PathfinderMob {
             case WAIT -> {
                 setStatus("Жду");
                 getNavigation().stop();
-                if (player != null && distanceToSqr(player) < 36) getLookControl().setLookAt(player, 20, 30);
+                if (distanceToSqr(player) < 36) getLookControl().setLookAt(player, 20, 30);
             }
             case HOME -> {
                 setStatus("Иду домой");
@@ -282,7 +324,7 @@ public final class Companion extends PathfinderMob {
         }
         if (tickCount % 40 != 0) return;
         if (food <= 13) {
-            if (!eatFrom(pack, 0, pack.getContainerSize(), 13)) work.eatAtHome(level, home);
+            if (!eatFrom(pack, 0, pack.getContainerSize(), 13)) work.eatAtHome(level, player);
         }
         if (food == 0) hurt(damageSources().starve(), 1);
         if (food >= 16 && getHealth() < getMaxHealth() && tickCount % 120 == 0) {
@@ -362,19 +404,15 @@ public final class Companion extends PathfinderMob {
         speak(player, false, "Передышка помогла. Я снова на ногах.");
     }
 
-    private boolean goHomeForFood(ServerLevel level) {
-        if (!work.hasFoodAtHome(level, home)) return false;
-        setStatus("Иду за едой домой");
-        if (tickCount % 20 == 0) goTo(home, 0.95);
-        return distanceToSqr(Vec3.atCenterOf(home)) < 25 || !getNavigation().isDone();
+    private boolean goToStorageForFood(ServerLevel level, ServerPlayer player) {
+        BlockPos destination = storageDestination(level);
+        if (destination == null || !work.hasFoodAtHome(level, player)) return false;
+        setStatus("Иду за едой");
+        if (tickCount % 20 == 0) goTo(destination, 0.95);
+        return distanceToSqr(Vec3.atCenterOf(destination)) < 25 || !getNavigation().isDone();
     }
 
     private void follow(ServerLevel level, ServerPlayer player) {
-        if (player == null) {
-            setStatus("Жду возвращения");
-            getNavigation().stop();
-            return;
-        }
         double distance = distanceToSqr(player);
         if (rank(Skill.CAVE) > 0 && !level.canSeeSky(player.blockPosition()) && level.getMaxLocalRawBrightness(player.blockPosition()) <= 7
                 && tickCount % 80 == 0) {
@@ -401,7 +439,7 @@ public final class Companion extends PathfinderMob {
         if (position().distanceToSqr(lastFollow) <= 0.0225) stuckTicks += 12;
         else stuckTicks = 0;
         lastFollow = position();
-        if ((!walking || stuckTicks >= 36) && distance <= 144 && work.traverseGap(level, player.blockPosition())) {
+        if ((!walking || stuckTicks >= 36) && distance <= 144 && work.traverseGap(level, player)) {
             stuckTicks = 0;
         } else if (distance > 25 && onClimbable() && player.getY() > getY() + 1) {
             setDeltaMovement(getDeltaMovement().x, 0.18, getDeltaMovement().z);
@@ -414,10 +452,6 @@ public final class Companion extends PathfinderMob {
         ServerLevel level = (ServerLevel) level();
         if (!level.hasChunkAt(pos)) return false;
         return getNavigation().moveTo(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5, speed(pace));
-    }
-
-    private void openDoor(ServerLevel level) {
-        if (tickCount % 5 == 0) work.serviceDoor(level);
     }
 
     private boolean danger(ServerLevel level, ServerPlayer player) {
@@ -581,6 +615,7 @@ public final class Companion extends PathfinderMob {
         if (owner != null) tag.putUUID("Owner", owner);
         if (home != null) tag.put("Home", NbtUtils.writeBlockPos(home));
         if (mine != null) tag.put("Mine", NbtUtils.writeBlockPos(mine));
+        if (storage != null) GlobalPos.CODEC.encodeStart(NbtOps.INSTANCE, storage).result().ifPresent(value -> tag.put("Storage", value));
         tag.putString("Task", mode.name());
         var items = net.minecraft.core.NonNullList.withSize(pack.getContainerSize(), ItemStack.EMPTY);
         for (int slot = 0; slot < items.size(); slot++) items.set(slot, pack.getItem(slot));
@@ -600,6 +635,7 @@ public final class Companion extends PathfinderMob {
         owner = tag.hasUUID("Owner") ? tag.getUUID("Owner") : null;
         home = NbtUtils.readBlockPos(tag, "Home").orElse(null);
         mine = NbtUtils.readBlockPos(tag, "Mine").orElse(null);
+        storage = tag.contains("Storage") ? GlobalPos.CODEC.parse(NbtOps.INSTANCE, tag.get("Storage")).result().orElse(null) : null;
         try {
             mode = Mode.valueOf(tag.getString("Task"));
         } catch (IllegalArgumentException ignored) {
